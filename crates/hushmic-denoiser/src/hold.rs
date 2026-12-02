@@ -7,11 +7,16 @@
 //! talker, however far away it is. A far voice that never stops wears the
 //! memory down the same way within a minute.
 //!
-//! The hold remembers the model's state while speech comes out, and puts
-//! it back every two seconds for as long as nothing comes out: in a pause,
-//! and under a voice the model is removing. Only a hop the model answered
-//! with silence is touched, so nothing that is being passed is disturbed,
-//! and the first voice the model does pass becomes the one it remembers.
+//! The hold remembers the model's state while speech comes out, and pulls
+//! the state a little way back toward it on every hop nothing comes out:
+//! in a pause, and under a voice the model is removing. Only a hop the
+//! model answered with silence is touched, so nothing that is being passed
+//! is disturbed, and the first voice the model does pass becomes the one
+//! it remembers.
+//!
+//! A pull, not a jump: putting the whole memory back at once every two
+//! seconds left the model drifting toward a loud far voice in between, and
+//! the jump itself let 100-400 ms of that voice out right after it.
 //!
 //! Off by default: a [`crate::Denoiser`] that never turns it on computes
 //! exactly what it did without it.
@@ -26,8 +31,10 @@ use crate::stft::{FREQ_BINS, HOP, SPEC_LEN};
 const SILENT_DB: f32 = -75.0;
 /// The model's output above this is speech it passed: worth remembering.
 const SPEECH_DB: f32 = -60.0;
-/// The memory is put back every two seconds of silence.
-const RESTORE_EVERY_HOPS: u32 = 200;
+/// How far each silent hop moves the state toward the memory: about a
+/// third of a second to close most of the gap. Half this is too weak to
+/// keep up with a loud far voice; much more makes the jump that leaks.
+const PULL: f32 = 0.03;
 /// The end of the state that is never put back: the buffers of the
 /// output side (the deep-filter convolution over time and the three
 /// decoder convolutions, the same in dpdfnet2 and dpdfnet8). Copied from a
@@ -51,7 +58,6 @@ pub(crate) struct VoiceHold {
     /// passed speech.
     remembered: Vec<f32>,
     has_memory: bool,
-    silent_hops: u32,
 }
 
 impl VoiceHold {
@@ -62,7 +68,6 @@ impl VoiceHold {
             on: false,
             remembered: vec![0f32; state_size.saturating_sub(OUTPUT_TAIL)],
             has_memory: false,
-            silent_hops: 0,
         }
     }
 
@@ -75,7 +80,6 @@ impl VoiceHold {
         self.on = on;
         if !on {
             self.has_memory = false;
-            self.silent_hops = 0;
         }
     }
 
@@ -83,7 +87,6 @@ impl VoiceHold {
     /// again): the talker's memory goes back in, so the same voice is
     /// still the talker.
     pub(crate) fn after_reset(&mut self, state: &mut [f32]) {
-        self.silent_hops = 0;
         if self.on && self.has_memory && self.fits(state) {
             state[..self.remembered.len()].copy_from_slice(&self.remembered);
         }
@@ -91,27 +94,23 @@ impl VoiceHold {
 
     /// After a hop the model computed: `state` is its new state, `out_db`
     /// the level of what it let through (before the strength limit mixes
-    /// the original back in). True when the memory was put back.
+    /// the original back in). True when the state was pulled.
     pub(crate) fn after_hop(&mut self, state: &mut [f32], out_db: f32) -> bool {
         if !self.on || !self.fits(state) {
             return false;
         }
         let n = self.remembered.len();
-        let mut restored = false;
-        if out_db < SILENT_DB {
-            self.silent_hops = self.silent_hops.saturating_add(1);
-            if self.has_memory && self.silent_hops.is_multiple_of(RESTORE_EVERY_HOPS) {
-                state[..n].copy_from_slice(&self.remembered);
-                restored = true;
-            }
-        } else {
-            self.silent_hops = 0;
-        }
         if out_db > SPEECH_DB {
             self.remembered.copy_from_slice(&state[..n]);
             self.has_memory = true;
         }
-        restored
+        let pull = out_db < SILENT_DB && self.has_memory;
+        if pull {
+            for (s, r) in state[..n].iter_mut().zip(&self.remembered) {
+                *s += PULL * (r - *s);
+            }
+        }
+        pull
     }
 
     fn fits(&self, state: &[f32]) -> bool {
@@ -135,7 +134,7 @@ mod tests {
         h
     }
 
-    /// `hops` silent hops; whether any of them put the memory back.
+    /// `hops` silent hops; whether any of them pulled the state.
     fn silence(h: &mut VoiceHold, s: &mut [f32], hops: u32) -> bool {
         (0..hops).fold(false, |any, _| h.after_hop(s, QUIET) || any)
     }
@@ -169,48 +168,47 @@ mod tests {
         let mut s = vec![1.0; N];
         assert!(!h.after_hop(&mut s, SPEECH));
         s = vec![2.0; N];
-        assert!(!silence(&mut h, &mut s, 3 * RESTORE_EVERY_HOPS));
+        assert!(!silence(&mut h, &mut s, 600));
         h.after_reset(&mut s);
         assert!(s.iter().all(|&v| v == 2.0));
     }
 
     #[test]
-    fn the_memory_goes_back_every_two_seconds_of_silence() {
+    fn silence_pulls_the_state_back_to_the_memory_a_little_each_hop() {
         let mut h = held(N);
         let mut s = vec![1.0; N];
         assert!(
             !h.after_hop(&mut s, SPEECH),
-            "speech is remembered, not restored"
+            "speech is remembered, not pulled"
         );
         s = vec![2.0; N]; // the state drifts while nothing is said
-        assert!(!silence(&mut h, &mut s, RESTORE_EVERY_HOPS - 1));
-        assert!(h.after_hop(&mut s, QUIET), "at two seconds");
-        assert_eq!(s[..4], [1.0; 4]);
+        assert!(h.after_hop(&mut s, QUIET));
+        assert!(
+            (s[0] - (2.0 - PULL)).abs() < 1e-6,
+            "a small step, not a jump: {}",
+            s[0]
+        );
+        silence(&mut h, &mut s, 300);
+        assert!(
+            s[..4].iter().all(|&v| (v - 1.0).abs() < 1e-3),
+            "back after three seconds"
+        );
         assert!(s[4..].iter().all(|&v| v == 2.0), "the output tail stays");
-        s = vec![2.0; N];
-        assert!(!silence(&mut h, &mut s, RESTORE_EVERY_HOPS - 1));
-        assert!(h.after_hop(&mut s, QUIET), "and at four");
     }
 
     #[test]
-    fn a_hop_that_sounds_is_never_restored_and_starts_the_count_again() {
+    fn a_hop_that_sounds_is_never_pulled() {
         let mut h = held(N);
         let mut s = vec![1.0; N];
         h.after_hop(&mut s, SPEECH);
         s = vec![2.0; N];
-        assert!(!silence(&mut h, &mut s, RESTORE_EVERY_HOPS - 1));
-        // between silence and speech: neither restored nor remembered
+        // between silence and speech: neither pulled nor remembered
         assert!(!h.after_hop(&mut s, -70.0));
         assert!(s.iter().all(|&v| v == 2.0));
-        assert!(
-            !silence(&mut h, &mut s, RESTORE_EVERY_HOPS - 1),
-            "counted from zero"
-        );
         assert!(h.after_hop(&mut s, QUIET));
-        assert_eq!(
-            s[..4],
-            [1.0; 4],
-            "the speech from before, not the hop between"
+        assert!(
+            s[0] < 2.0,
+            "toward the speech from before, not the hop between"
         );
     }
 
@@ -222,15 +220,15 @@ mod tests {
         s = vec![5.0; N]; // someone else, and the model lets them through
         h.after_hop(&mut s, SPEECH);
         s = vec![2.0; N];
-        assert!(silence(&mut h, &mut s, RESTORE_EVERY_HOPS));
-        assert_eq!(s[..4], [5.0; 4]);
+        silence(&mut h, &mut s, 300);
+        assert!((s[0] - 5.0).abs() < 1e-3);
     }
 
     #[test]
-    fn nothing_is_put_back_before_anything_was_said() {
+    fn nothing_is_pulled_before_anything_was_said() {
         let mut h = held(N);
         let mut s = vec![2.0; N];
-        assert!(!silence(&mut h, &mut s, 3 * RESTORE_EVERY_HOPS));
+        assert!(!silence(&mut h, &mut s, 600));
         h.after_reset(&mut s);
         assert!(s.iter().all(|&v| v == 2.0));
     }
@@ -244,16 +242,12 @@ mod tests {
         h.after_reset(&mut s);
         assert_eq!(s[..4], [1.0; 4]);
         assert!(s[4..].iter().all(|&v| v == 0.0), "the tail starts fresh");
-        assert!(
-            !silence(&mut h, &mut s, RESTORE_EVERY_HOPS - 1),
-            "counted from zero"
-        );
         h.set_on(false);
         h.set_on(true);
         s = vec![0.0; N];
         h.after_reset(&mut s);
         assert!(s.iter().all(|&v| v == 0.0), "forgotten");
-        assert!(!silence(&mut h, &mut s, 3 * RESTORE_EVERY_HOPS));
+        assert!(!silence(&mut h, &mut s, 600));
     }
 
     #[test]
@@ -263,13 +257,13 @@ mod tests {
         let mut s = vec![1.0; 4];
         h.after_hop(&mut s, SPEECH);
         s = vec![2.0; 4];
-        assert!(!silence(&mut h, &mut s, 3 * RESTORE_EVERY_HOPS));
+        assert!(!silence(&mut h, &mut s, 600));
         h.after_reset(&mut s);
         assert_eq!(s, [2.0; 4]);
         // not the size it was made for
         let mut h = held(N);
         let mut s = vec![1.0; N + 8];
         h.after_hop(&mut s, SPEECH);
-        assert!(!silence(&mut h, &mut s, 3 * RESTORE_EVERY_HOPS));
+        assert!(!silence(&mut h, &mut s, 600));
     }
 }

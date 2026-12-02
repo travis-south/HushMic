@@ -3,8 +3,9 @@
 //! That it keeps a far voice out is a property of the models on voices
 //! with a room around them; it was measured on recordings (HushMic issue
 //! 34) and is not something a short fixture can pin. What is pinned here
-//! is the safe side: on, nothing changes while speech is being passed, and
-//! putting the memory back makes no sound in a pause.
+//! is the safe side: on, speech that is being passed keeps its level and
+//! changes by nothing anyone can hear, and pulling the memory back makes
+//! no sound in a pause.
 
 mod common;
 
@@ -28,6 +29,10 @@ fn run(den: &mut Denoiser, input: &[f32]) -> Vec<f32> {
     out
 }
 
+fn db(x: &[f32]) -> f32 {
+    10.0 * (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32 + 1e-12).log10()
+}
+
 fn peak(x: &[f32]) -> f32 {
     x.iter().fold(0f32, |m, v| m.max(v.abs()))
 }
@@ -35,8 +40,7 @@ fn peak(x: &[f32]) -> f32 {
 #[test]
 fn on_it_changes_no_speech_and_makes_no_sound_in_a_pause() {
     let noisy = read_flac_mono_f32(&repo_root().join("tests/fixtures/noisy_public_48k.flac"));
-    // six seconds of speech in noise, then five seconds of nothing: the
-    // memory goes back at two and at four seconds of the pause
+    // six seconds of speech in noise, then five seconds of nothing
     let speech = 600 * HOP;
     let mut input = noisy[..speech].to_vec();
     input.resize(speech + 500 * HOP, 0.0);
@@ -50,11 +54,18 @@ fn on_it_changes_no_speech_and_makes_no_sound_in_a_pause() {
         assert!(held.voice_hold());
         let (a, b) = (run(&mut plain, &input), run(&mut held, &input));
         assert!(peak(&a[..speech]) > 0.05, "{model}: the fixture has speech");
-        // the pause begins before anything was put back
-        let untouched = speech + 190 * HOP;
-        assert!(a[..untouched] == b[..untouched], "{model}: speech changed");
+        // the gaps between words are pulled too: every half second of the
+        // speech keeps its level, and what changed is 30 dB under it
+        for (x, y) in a[..speech]
+            .chunks(50 * HOP)
+            .zip(b[..speech].chunks(50 * HOP))
+        {
+            let d: Vec<f32> = x.iter().zip(y).map(|(p, q)| p - q).collect();
+            assert!((db(x) - db(y)).abs() < 0.5, "{model}: speech level changed");
+            assert!(db(&d) < db(x) - 30.0, "{model}: speech changed");
+        }
         // one second in, the model's own tail is over; from there on the
-        // pause is silent, through both moments the memory goes back
+        // pause is silent while the state is pulled back
         let pause = &b[speech + 100 * HOP..];
         assert!(peak(pause) < 1e-4, "{model}: {} in the pause", peak(pause));
         // off again, and from a fresh start, it is the plain denoiser
